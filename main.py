@@ -1,0 +1,561 @@
+import os
+import json
+import uuid
+import sqlite3
+import subprocess
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from apscheduler.schedulers.background import BackgroundScheduler
+from google import genai
+from google.genai import types
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+MEDIA_DIR = BASE_DIR / "media"
+SOURCE_DIR = MEDIA_DIR / "sources"
+CLIPS_DIR = MEDIA_DIR / "clips"
+DB_PATH = BASE_DIR / "clipflow.db"
+
+SOURCE_DIR.mkdir(parents=True, exist_ok=True)
+CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="ClipFlow Personal AI Automation")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/media", StaticFiles(directory=str(MEDIA_DIR)), name="media")
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
+
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_db()
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                source_url TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clips (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                start_sec INTEGER NOT NULL,
+                end_sec INTEGER NOT NULL,
+                viral_score INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                caption TEXT NOT NULL,
+                hashtags TEXT NOT NULL,
+                lead_cta TEXT NOT NULL,
+                platforms TEXT NOT NULL,
+                scheduled_at TEXT NOT NULL,
+                video_rel_path TEXT,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS system_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+init_db()
+
+
+class VideoIngestRequest(BaseModel):
+    url: str
+    target_clips: int = 10
+    interval_hours: int = 6
+    platforms: List[str] = ["YouTube Shorts", "Instagram Reels", "TikTok", "Facebook Reels"]
+
+
+class GeneratedClipPlan(BaseModel):
+    start_sec: int
+    end_sec: int
+    viral_score: int
+    title: str
+    caption: str
+    hashtags: List[str]
+    lead_cta: str
+
+
+class ClipBatchResponse(BaseModel):
+    items: List[GeneratedClipPlan]
+
+
+class ClipOut(BaseModel):
+    id: str
+    job_id: str
+    source_url: str
+    start_sec: int
+    end_sec: int
+    viral_score: int
+    title: str
+    caption: str
+    hashtags: List[str]
+    lead_cta: str
+    platforms: List[str]
+    scheduled_at: str
+    video_url: Optional[str]
+    status: str
+
+
+class JobOut(BaseModel):
+    id: str
+    source_url: str
+    status: str
+    message: Optional[str]
+    created_at: str
+
+
+class SystemStateOut(BaseModel):
+    clips: List[ClipOut]
+    active_job: Optional[JobOut]
+    needs_new_video_alert: bool
+    alert_message: Optional[str]
+
+
+def send_telegram_alert(text: str):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"[Telegram Alert Error] {e}")
+
+
+def trigger_publish_webhook(clip_row: sqlite3.Row):
+    if not PUBLISH_WEBHOOK_URL:
+        return
+    try:
+        payload = {
+            "clip_id": clip_row["id"],
+            "title": clip_row["title"],
+            "caption": clip_row["caption"],
+            "hashtags": json.loads(clip_row["hashtags"]),
+            "lead_cta": clip_row["lead_cta"],
+            "platforms": json.loads(clip_row["platforms"]),
+            "video_rel_path": clip_row["video_rel_path"],
+            "published_at": datetime.now(timezone.utc).isoformat(),
+        }
+        httpx.post(PUBLISH_WEBHOOK_URL, json=payload, timeout=15)
+    except Exception as e:
+        print(f"[Publish Webhook Error] {e}")
+
+
+def download_source_video(url: str, job_id: str) -> Optional[Path]:
+    out_template = str(SOURCE_DIR / f"{job_id}.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "-f",
+        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        out_template,
+        url,
+    ]
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        expected = SOURCE_DIR / f"{job_id}.mp4"
+        if expected.exists():
+            return expected
+        matches = list(SOURCE_DIR.glob(f"{job_id}.*"))
+        return matches[0] if matches else None
+    except Exception as e:
+        print(f"[yt-dlp Error] {e}")
+        return None
+
+
+def get_video_duration(source_mp4: Optional[Path]) -> int:
+    if not source_mp4 or not source_mp4.exists():
+        return 1800
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(source_mp4),
+    ]
+    try:
+        out = subprocess.check_output(cmd).decode().strip()
+        return max(60, int(float(out)))
+    except Exception:
+        return 1800
+
+
+def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: str) -> Optional[str]:
+    duration = max(15, min(90, end_sec - start_sec))
+    output_mp4 = CLIPS_DIR / f"{clip_id}.mp4"
+    vf_filter = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        str(max(0, start_sec)),
+        "-i",
+        str(source_mp4),
+        "-t",
+        str(duration),
+        "-vf",
+        vf_filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        str(output_mp4),
+    ]
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if output_mp4.exists():
+            return f"/media/clips/{clip_id}.mp4"
+    except Exception as e:
+        print(f"[FFmpeg Error] {e}")
+    return None
+
+
+def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[GeneratedClipPlan]:
+    safe_count = max(1, min(25, count))
+    if not client:
+        step = max(30, (total_duration - 60) // safe_count)
+        return [
+            GeneratedClipPlan(
+                start_sec=min(total_duration - 45, max(0, i * step)),
+                end_sec=min(total_duration, max(45, i * step + 45)),
+                viral_score=max(70, 96 - i),
+                title=f"Viral Takeaway #{i + 1}: Key Insight",
+                caption=f"Short highlight #{i + 1} from this video. Watch till the end.",
+                hashtags=["#shorts", "#reels", "#podcastclips", "#growth", "#tips"],
+                lead_cta="Comment 'INFO' or check the bio link for details.",
+            )
+            for i in range(safe_count)
+        ]
+
+    prompt = f"""
+    You are an expert short-form content strategist & lead generation copywriter.
+    Analyze this long-form YouTube/podcast video URL: {url}
+    Total video duration is approximately {total_duration} seconds.
+    Create {safe_count} distinct, high-retention vertical short clip plans (each 30 to 60 seconds long, within 0 to {total_duration} seconds).
+    For each clip return:
+    - start_sec: integer start second (>= 0)
+    - end_sec: integer end second (<= {total_duration}, 30 to 60s after start_sec)
+    - viral_score: integer 1-100
+    - title: high-CTR short title (max 65 chars)
+    - caption: engaging caption with hook + value
+    - hashtags: list of 5 relevant hashtags
+    - lead_cta: clear call-to-action for leads, DMs, or bio link clicks
+    """
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ClipBatchResponse,
+        ),
+    )
+    return ClipBatchResponse.model_validate_json(response.text).items
+
+
+def process_video_pipeline(job_id: str, req: VideoIngestRequest):
+    conn = get_db()
+    try:
+        conn.execute(
+            "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
+            ("processing", "ভিডিও ডাউনলোড হচ্ছে...", job_id),
+        )
+        conn.commit()
+
+        source_mp4 = download_source_video(req.url, job_id)
+        total_duration = get_video_duration(source_mp4)
+
+        conn.execute(
+            "UPDATE jobs SET message = ? WHERE id = ?",
+            ("AI দিয়ে ক্লিপ, টাইটেল, ক্যাপশন ও হ্যাসট্যাগ তৈরি হচ্ছে...", job_id),
+        )
+        conn.commit()
+
+        plans = plan_clips_with_ai(req.url, req.target_clips, total_duration)
+        sorted_plans = sorted(plans, key=lambda x: x.viral_score, reverse=True)
+
+        base_time = datetime.now(timezone.utc) + timedelta(minutes=15)
+
+        for idx, plan in enumerate(sorted_plans):
+            clip_id = str(uuid.uuid4())[:8]
+            conn.execute(
+                "UPDATE jobs SET message = ? WHERE id = ?",
+                (f"রিলস কাটিং ও 9:16 রেন্ডারিং ({idx + 1}/{len(sorted_plans)})...", job_id),
+            )
+            conn.commit()
+
+            start_s = max(0, min(plan.start_sec, max(0, total_duration - 20)))
+            end_s = max(start_s + 20, min(plan.end_sec, total_duration))
+
+            video_rel_path = None
+            if source_mp4:
+                video_rel_path = cut_vertical_clip(source_mp4, start_s, end_s, clip_id)
+
+            scheduled_at = (base_time + timedelta(hours=idx * max(1, req.interval_hours))).isoformat()
+
+            conn.execute(
+                """
+                INSERT INTO clips (
+                    id, job_id, source_url, start_sec, end_sec, viral_score,
+                    title, caption, hashtags, lead_cta, platforms,
+                    scheduled_at, video_rel_path, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clip_id,
+                    job_id,
+                    req.url,
+                    start_s,
+                    end_s,
+                    plan.viral_score,
+                    plan.title,
+                    plan.caption,
+                    json.dumps(plan.hashtags),
+                    plan.lead_cta,
+                    json.dumps(req.platforms),
+                    scheduled_at,
+                    video_rel_path,
+                    "scheduled",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            conn.commit()
+
+        if source_mp4 and source_mp4.exists():
+            try:
+                source_mp4.unlink()
+            except Exception:
+                pass
+
+        conn.execute(
+            "INSERT OR REPLACE INTO system_meta (key, value) VALUES ('empty_alert_sent', '0')"
+        )
+        conn.execute(
+            "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
+            ("completed", f"সফলভাবে {len(sorted_plans)}টি রিলস/শর্টস রেডি ও শিডিউল হয়েছে!", job_id),
+        )
+        conn.commit()
+    except Exception as e:
+        conn.execute(
+            "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
+            ("failed", f"ত্রুটি: {str(e)}", job_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def scheduled_publisher_tick():
+    conn = get_db()
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        due_clips = conn.execute(
+            "SELECT * FROM clips WHERE status = 'scheduled' AND scheduled_at <= ?",
+            (now_iso,),
+        ).fetchall()
+
+        for row in due_clips:
+            trigger_publish_webhook(row)
+            conn.execute("UPDATE clips SET status = 'published' WHERE id = ?", (row["id"],))
+        conn.commit()
+
+        total_clips = conn.execute("SELECT COUNT(*) AS cnt FROM clips").fetchone()["cnt"]
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM clips WHERE status = 'scheduled'"
+        ).fetchone()["cnt"]
+
+        if total_clips > 0 and remaining == 0:
+            meta = conn.execute(
+                "SELECT value FROM system_meta WHERE key = 'empty_alert_sent'"
+            ).fetchone()
+            if not meta or meta["value"] != "1":
+                send_telegram_alert(
+                    "🔔 ClipFlow Alert: সব রিলস/শর্টস আপলোড শেষ! নতুন ট্রেন্ডিং ভিডিও বা পডকাস্টের লিংক পেস্ট করুন।"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO system_meta (key, value) VALUES ('empty_alert_sent', '1')"
+                )
+                conn.commit()
+    finally:
+        conn.close()
+
+
+scheduler = BackgroundScheduler()
+scheduler.add_job(scheduled_publisher_tick, "interval", seconds=30)
+scheduler.start()
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/state", response_model=SystemStateOut)
+def get_state():
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT * FROM clips ORDER BY created_at DESC, viral_score DESC").fetchall()
+        job_row = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 1").fetchone()
+
+        clips_out = [
+            ClipOut(
+                id=r["id"],
+                job_id=r["job_id"],
+                source_url=r["source_url"],
+                start_sec=r["start_sec"],
+                end_sec=r["end_sec"],
+                viral_score=r["viral_score"],
+                title=r["title"],
+                caption=r["caption"],
+                hashtags=json.loads(r["hashtags"]),
+                lead_cta=r["lead_cta"],
+                platforms=json.loads(r["platforms"]),
+                scheduled_at=r["scheduled_at"],
+                video_url=r["video_rel_path"],
+                status=r["status"],
+            )
+            for r in rows
+        ]
+
+        active_job = (
+            JobOut(
+                id=job_row["id"],
+                source_url=job_row["source_url"],
+                status=job_row["status"],
+                message=job_row["message"],
+                created_at=job_row["created_at"],
+            )
+            if job_row
+            else None
+        )
+
+        scheduled_count = sum(1 for c in clips_out if c.status == "scheduled")
+        is_processing = active_job is not None and active_job.status in ("queued", "processing")
+        needs_alert = (len(clips_out) == 0 or scheduled_count == 0) and not is_processing
+
+        alert_msg = (
+            "সব শর্টস/রিলস শেষ হয়ে গেছে! নতুন ট্রেন্ডিং ইউটিউব ভিডিও বা পডকাস্টের লিংক পেস্ট করুন।"
+            if needs_alert
+            else None
+        )
+
+        return SystemStateOut(
+            clips=clips_out,
+            active_job=active_job,
+            needs_new_video_alert=needs_alert,
+            alert_message=alert_msg,
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/api/ingest")
+def ingest_video(req: VideoIngestRequest, background_tasks: BackgroundTasks):
+    if not req.url.strip():
+        raise HTTPException(status_code=400, detail="একটি বৈধ YouTube বা পডকাস্ট লিংক দিন।")
+
+    job_id = str(uuid.uuid4())[:8]
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO jobs (id, source_url, status, message, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                job_id,
+                req.url.strip(),
+                "queued",
+                "কিউতে যুক্ত হয়েছে, প্রসেসিং শুরু হচ্ছে...",
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    background_tasks.add_task(process_video_pipeline, job_id, req)
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.post("/api/clips/{clip_id}/publish-now")
+def publish_now(clip_id: str):
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM clips WHERE id = ?", (clip_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="ক্লিপ পাওয়া যায়নি।")
+        trigger_publish_webhook(row)
+        conn.execute("UPDATE clips SET status = 'published' WHERE id = ?", (clip_id,))
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.delete("/api/clips/{clip_id}")
+def delete_clip(clip_id: str):
+    conn = get_db()
+    try:
+        conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
