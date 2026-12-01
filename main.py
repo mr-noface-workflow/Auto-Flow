@@ -5,7 +5,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import List, Optional, Dict
 
 import httpx
 from dotenv import load_dotenv
@@ -28,7 +28,7 @@ DB_PATH = BASE_DIR / "clipflow.db"
 SOURCE_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="ClipFlow Personal AI Automation")
+app = FastAPI(title="Auto-Flow Personal AI Automation")
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,6 +44,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://auto-flow-izpx.onrender.com").rstrip("/")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -81,6 +82,7 @@ def init_db():
                 caption TEXT NOT NULL,
                 hashtags TEXT NOT NULL,
                 lead_cta TEXT NOT NULL,
+                platform_posts TEXT NOT NULL,
                 platforms TEXT NOT NULL,
                 scheduled_at TEXT NOT NULL,
                 video_rel_path TEXT,
@@ -107,9 +109,23 @@ init_db()
 
 class VideoIngestRequest(BaseModel):
     url: str
-    target_clips: int = 10
+    target_clips: int = 12
     interval_hours: int = 6
     platforms: List[str] = ["YouTube Shorts", "Instagram Reels", "TikTok", "Facebook Reels"]
+
+
+class PlatformPostSpec(BaseModel):
+    title: str
+    caption: str
+    hashtags: List[str]
+    cta: str
+
+
+class PlatformPostsBundle(BaseModel):
+    youtube_shorts: PlatformPostSpec
+    instagram_reels: PlatformPostSpec
+    tiktok: PlatformPostSpec
+    facebook_reels: PlatformPostSpec
 
 
 class GeneratedClipPlan(BaseModel):
@@ -120,6 +136,7 @@ class GeneratedClipPlan(BaseModel):
     caption: str
     hashtags: List[str]
     lead_cta: str
+    platform_posts: PlatformPostsBundle
 
 
 class ClipBatchResponse(BaseModel):
@@ -137,9 +154,11 @@ class ClipOut(BaseModel):
     caption: str
     hashtags: List[str]
     lead_cta: str
+    platform_posts: Dict[str, PlatformPostSpec]
     platforms: List[str]
     scheduled_at: str
     video_url: Optional[str]
+    full_video_url: Optional[str]
     status: str
 
 
@@ -175,17 +194,22 @@ def trigger_publish_webhook(clip_row: sqlite3.Row):
     if not PUBLISH_WEBHOOK_URL:
         return
     try:
+        rel_path = clip_row["video_rel_path"]
+        full_url = f"{PUBLIC_BASE_URL}{rel_path}" if rel_path else None
         payload = {
             "clip_id": clip_row["id"],
+            "source_url": clip_row["source_url"],
             "title": clip_row["title"],
             "caption": clip_row["caption"],
             "hashtags": json.loads(clip_row["hashtags"]),
             "lead_cta": clip_row["lead_cta"],
+            "platform_posts": json.loads(clip_row["platform_posts"]),
             "platforms": json.loads(clip_row["platforms"]),
-            "video_rel_path": clip_row["video_rel_path"],
+            "video_rel_path": rel_path,
+            "full_video_url": full_url,
             "published_at": datetime.now(timezone.utc).isoformat(),
         }
-        httpx.post(PUBLISH_WEBHOOK_URL, json=payload, timeout=15)
+        httpx.post(PUBLISH_WEBHOOK_URL, json=payload, timeout=20)
     except Exception as e:
         print(f"[Publish Webhook Error] {e}")
 
@@ -271,36 +295,72 @@ def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: s
     return None
 
 
+def build_fallback_bundle(index: int) -> PlatformPostsBundle:
+    base_title = f"Viral Takeaway #{index + 1}: High-Value Insight"
+    base_cap = f"Key moment #{index + 1} from this video. Watch till the end."
+    cta = "Comment 'INFO' or check the bio link for details."
+    return PlatformPostsBundle(
+        youtube_shorts=PlatformPostSpec(
+            title=f"{base_title} #shorts",
+            caption=f"{base_cap}\n\n{cta}",
+            hashtags=["#shorts", "#youtubeshorts", "#viralshorts", "#tips", "#growth"],
+            cta=cta,
+        ),
+        instagram_reels=PlatformPostSpec(
+            title=base_title,
+            caption=f"{base_cap}\n\n{cta}",
+            hashtags=["#reels", "#reelsinstagram", "#viralreels", "#mindset", "#creators"],
+            cta=cta,
+        ),
+        tiktok=PlatformPostSpec(
+            title=base_title[:65],
+            caption=f"Wait for it — {base_cap} {cta}",
+            hashtags=["#tiktok", "#fyp", "#viral", "#learnontiktok", "#clips"],
+            cta=cta,
+        ),
+        facebook_reels=PlatformPostSpec(
+            title=base_title,
+            caption=f"দেখুন এই অংশটি — {base_cap}\n\n{cta}",
+            hashtags=["#facebookreels", "#reels", "#viral", "#bangladesh", "#content"],
+            cta=cta,
+        ),
+    )
+
+
 def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[GeneratedClipPlan]:
     safe_count = max(1, min(25, count))
     if not client:
         step = max(30, (total_duration - 60) // safe_count)
-        return [
-            GeneratedClipPlan(
-                start_sec=min(total_duration - 45, max(0, i * step)),
-                end_sec=min(total_duration, max(45, i * step + 45)),
-                viral_score=max(70, 96 - i),
-                title=f"Viral Takeaway #{i + 1}: Key Insight",
-                caption=f"Short highlight #{i + 1} from this video. Watch till the end.",
-                hashtags=["#shorts", "#reels", "#podcastclips", "#growth", "#tips"],
-                lead_cta="Comment 'INFO' or check the bio link for details.",
+        items = []
+        for i in range(safe_count):
+            bundle = build_fallback_bundle(i)
+            items.append(
+                GeneratedClipPlan(
+                    start_sec=min(total_duration - 45, max(0, i * step)),
+                    end_sec=min(total_duration, max(45, i * step + 45)),
+                    viral_score=max(70, 96 - i),
+                    title=bundle.youtube_shorts.title,
+                    caption=bundle.instagram_reels.caption,
+                    hashtags=bundle.instagram_reels.hashtags,
+                    lead_cta=bundle.instagram_reels.cta,
+                    platform_posts=bundle,
+                )
             )
-            for i in range(safe_count)
-        ]
+        return items
 
     prompt = f"""
-    You are an expert short-form content strategist & lead generation copywriter.
-    Analyze this long-form YouTube/podcast video URL: {url}
-    Total video duration is approximately {total_duration} seconds.
-    Create {safe_count} distinct, high-retention vertical short clip plans (each 30 to 60 seconds long, within 0 to {total_duration} seconds).
-    For each clip return:
-    - start_sec: integer start second (>= 0)
-    - end_sec: integer end second (<= {total_duration}, 30 to 60s after start_sec)
-    - viral_score: integer 1-100
-    - title: high-CTR short title (max 65 chars)
-    - caption: engaging caption with hook + value
-    - hashtags: list of 5 relevant hashtags
-    - lead_cta: clear call-to-action for leads, DMs, or bio link clicks
+    You are an expert short-form content strategist & multi-platform social media publisher.
+    Analyze this long-form video URL: {url}
+    Total duration is approximately {total_duration} seconds.
+    Create {safe_count} distinct, high-retention vertical short clip plans (30 to 60 seconds each, within 0 to {total_duration} seconds).
+
+    For each clip, tailor copy specifically to match the clip's topic AND each platform's style:
+    - youtube_shorts: search/CTR-friendly title, clear description/caption, 5 tags including #shorts, and CTA.
+    - instagram_reels: punchy hook caption, value/story, 5 niche hashtags, and CTA.
+    - tiktok: fast hook caption, concise wording, 5 trend/discovery hashtags, and CTA.
+    - facebook_reels: conversational/relatable caption, 5 hashtags, and comment/link CTA.
+
+    Also populate top-level title, caption, hashtags, and lead_cta as a clean default summary.
     """
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -327,7 +387,7 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
 
         conn.execute(
             "UPDATE jobs SET message = ? WHERE id = ?",
-            ("AI দিয়ে ক্লিপ, টাইটেল, ক্যাপশন ও হ্যাসট্যাগ তৈরি হচ্ছে...", job_id),
+            ("প্ল্যাটফর্ম অনুযায়ী টাইটেল, ক্যাপশন, হ্যাসট্যাগ ও CTA তৈরি হচ্ছে...", job_id),
         )
         conn.commit()
 
@@ -357,9 +417,9 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
                 """
                 INSERT INTO clips (
                     id, job_id, source_url, start_sec, end_sec, viral_score,
-                    title, caption, hashtags, lead_cta, platforms,
+                    title, caption, hashtags, lead_cta, platform_posts, platforms,
                     scheduled_at, video_rel_path, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clip_id,
@@ -372,6 +432,7 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
                     plan.caption,
                     json.dumps(plan.hashtags),
                     plan.lead_cta,
+                    plan.platform_posts.model_dump_json(),
                     json.dumps(req.platforms),
                     scheduled_at,
                     video_rel_path,
@@ -392,7 +453,7 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
         )
         conn.execute(
             "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
-            ("completed", f"সফলভাবে {len(sorted_plans)}টি রিলস/শর্টস রেডি ও শিডিউল হয়েছে!", job_id),
+            ("completed", f"সফলভাবে {len(sorted_plans)}টি রিলস/শর্টস ও প্ল্যাটফর্ম কন্টেন্ট রেডি!", job_id),
         )
         conn.commit()
     except Exception as e:
@@ -430,7 +491,7 @@ def scheduled_publisher_tick():
             ).fetchone()
             if not meta or meta["value"] != "1":
                 send_telegram_alert(
-                    "🔔 ClipFlow Alert: সব রিলস/শর্টস আপলোড শেষ! নতুন ট্রেন্ডিং ভিডিও বা পডকাস্টের লিংক পেস্ট করুন।"
+                    "🔔 Auto-Flow Alert: সব রিলস/শর্টস পোস্ট শেষ! নতুন ভিডিও বা পডকাস্টের লিংক পেস্ট করুন।"
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO system_meta (key, value) VALUES ('empty_alert_sent', '1')"
@@ -445,6 +506,11 @@ scheduler.add_job(scheduled_publisher_tick, "interval", seconds=30)
 scheduler.start()
 
 
+@app.get("/")
+def root():
+    return {"service": "Auto-Flow Backend", "status": "ok"}
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -457,25 +523,31 @@ def get_state():
         rows = conn.execute("SELECT * FROM clips ORDER BY created_at DESC, viral_score DESC").fetchall()
         job_row = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 1").fetchone()
 
-        clips_out = [
-            ClipOut(
-                id=r["id"],
-                job_id=r["job_id"],
-                source_url=r["source_url"],
-                start_sec=r["start_sec"],
-                end_sec=r["end_sec"],
-                viral_score=r["viral_score"],
-                title=r["title"],
-                caption=r["caption"],
-                hashtags=json.loads(r["hashtags"]),
-                lead_cta=r["lead_cta"],
-                platforms=json.loads(r["platforms"]),
-                scheduled_at=r["scheduled_at"],
-                video_url=r["video_rel_path"],
-                status=r["status"],
+        clips_out = []
+        for r in rows:
+            rel_path = r["video_rel_path"]
+            full_url = f"{PUBLIC_BASE_URL}{rel_path}" if rel_path else None
+            raw_posts = json.loads(r["platform_posts"]) if r["platform_posts"] else {}
+            clips_out.append(
+                ClipOut(
+                    id=r["id"],
+                    job_id=r["job_id"],
+                    source_url=r["source_url"],
+                    start_sec=r["start_sec"],
+                    end_sec=r["end_sec"],
+                    viral_score=r["viral_score"],
+                    title=r["title"],
+                    caption=r["caption"],
+                    hashtags=json.loads(r["hashtags"]),
+                    lead_cta=r["lead_cta"],
+                    platform_posts=raw_posts,
+                    platforms=json.loads(r["platforms"]),
+                    scheduled_at=r["scheduled_at"],
+                    video_url=rel_path,
+                    full_video_url=full_url,
+                    status=r["status"],
+                )
             )
-            for r in rows
-        ]
 
         active_job = (
             JobOut(
