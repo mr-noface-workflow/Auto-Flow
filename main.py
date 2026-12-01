@@ -225,44 +225,52 @@ def trigger_publish_webhook(clip_row: sqlite3.Row):
 
 def download_source_video(url: str, job_id: str) -> Optional[Path]:
     out_template = str(SOURCE_DIR / f"{job_id}.%(ext)s")
-    base_cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--extractor-args",
-        "youtube:player_client=android,web",
-        "-f",
-        "bv*[height<=1080]+ba/b[height<=1080]/b",
-        "--merge-output-format",
-        "mp4",
-        "-o",
-        out_template,
+    clients_to_try = [
+        "tv_embedded,web",
+        "android",
+        "mweb,web_safari",
     ]
-    if COOKIES_PATH.exists():
-        base_cmd.extend(["--cookies", str(COOKIES_PATH)])
-    base_cmd.append(url)
 
-    try:
-        res = subprocess.run(
-            base_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=240,
-        )
-        if res.returncode != 0:
-            err_tail = (res.stderr or "")[-600:].strip()
-            print(f"[yt-dlp Failed] exit={res.returncode} detail={err_tail}")
-            return None
+    for client_arg in clients_to_try:
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args",
+            f"youtube:player_client={client_arg}",
+            "-f",
+            "bv*[height<=1080]+ba/b[height<=1080]/b",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            out_template,
+        ]
+        if COOKIES_PATH.exists():
+            cmd.extend(["--cookies", str(COOKIES_PATH)])
+        cmd.append(url)
 
-        expected = SOURCE_DIR / f"{job_id}.mp4"
-        if expected.exists():
-            return expected
-        matches = list(SOURCE_DIR.glob(f"{job_id}.*"))
-        return matches[0] if matches else None
-    except Exception as e:
-        print(f"[yt-dlp Exception] {e}")
-        return None
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=240,
+            )
+            if res.returncode == 0:
+                expected = SOURCE_DIR / f"{job_id}.mp4"
+                if expected.exists():
+                    return expected
+                matches = list(SOURCE_DIR.glob(f"{job_id}.*"))
+                if matches:
+                    return matches[0]
+            else:
+                err_tail = (res.stderr or "")[-400:].strip()
+                print(f"[yt-dlp client={client_arg} failed] {err_tail}")
+        except Exception as e:
+            print(f"[yt-dlp client={client_arg} exception] {e}")
+
+    return None
 
 
 def get_video_duration(source_mp4: Optional[Path]) -> int:
@@ -401,7 +409,7 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
     """
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.8-flash",
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
