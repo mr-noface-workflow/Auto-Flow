@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import uuid
 import base64
 import sqlite3
@@ -48,8 +49,14 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://auto-flow-izpx.onrender.com").rstrip("/")
 YTDLP_COOKIES_B64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+YTDLP_COOKIES_TXT = os.getenv("YTDLP_COOKIES_TXT", "").strip()
 
-if YTDLP_COOKIES_B64:
+if YTDLP_COOKIES_TXT:
+    try:
+        COOKIES_PATH.write_text(YTDLP_COOKIES_TXT, encoding="utf-8")
+    except Exception as e:
+        print(f"[Cookies TXT Error] {e}")
+elif YTDLP_COOKIES_B64:
     try:
         COOKIES_PATH.write_bytes(base64.b64decode(YTDLP_COOKIES_B64))
     except Exception as e:
@@ -226,9 +233,10 @@ def trigger_publish_webhook(clip_row: sqlite3.Row):
 def download_source_video(url: str, job_id: str) -> Optional[Path]:
     out_template = str(SOURCE_DIR / f"{job_id}.%(ext)s")
     clients_to_try = [
-        "tv_embedded,web",
+        "default",
+        "ios",
         "android",
-        "mweb,web_safari",
+        "tv_embedded,web",
     ]
 
     for client_arg in clients_to_try:
@@ -236,8 +244,7 @@ def download_source_video(url: str, job_id: str) -> Optional[Path]:
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
-            "--extractor-args",
-            f"youtube:player_client={client_arg}",
+            "--force-ipv4",
             "-f",
             "bv*[height<=1080]+ba/b[height<=1080]/b",
             "--merge-output-format",
@@ -245,6 +252,8 @@ def download_source_video(url: str, job_id: str) -> Optional[Path]:
             "-o",
             out_template,
         ]
+        if client_arg != "default":
+            cmd.extend(["--extractor-args", f"youtube:player_client={client_arg}"])
         if COOKIES_PATH.exists():
             cmd.extend(["--cookies", str(COOKIES_PATH)])
         cmd.append(url)
@@ -265,7 +274,7 @@ def download_source_video(url: str, job_id: str) -> Optional[Path]:
                 if matches:
                     return matches[0]
             else:
-                err_tail = (res.stderr or "")[-400:].strip()
+                err_tail = (res.stderr or "")[-350:].strip()
                 print(f"[yt-dlp client={client_arg} failed] {err_tail}")
         except Exception as e:
             print(f"[yt-dlp client={client_arg} exception] {e}")
@@ -335,34 +344,43 @@ def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: s
     return None
 
 
-def build_fallback_bundle(index: int) -> PlatformPostsBundle:
-    base_title = f"Viral Takeaway #{index + 1}: High-Value Insight"
-    base_cap = f"Key moment #{index + 1} from this video. Watch till the end."
-    cta = "Comment 'INFO' or check the bio link for details."
+def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPostsBundle:
+    angles = [
+        ("সবচেয়ে বড় ভুলটা কোথায় হয়?", "যে পয়েন্টটা ৯০% মানুষ মিস করেন, সেটা এখানে পরিষ্কার করা হয়েছে।"),
+        ("১ মিনিটে আসল সারমর্ম", "পুরো আলোচনা থেকে সবচেয়ে কার্যকরী অংশটি আলাদা করে তুলে ধরা হলো।"),
+        ("কীভাবে দ্রুত ফলাফল পাবেন?", "বাস্তবে প্রয়োগ করার মতো সরাসরি একটি ধাপ এখানে দেখানো হয়েছে।"),
+        ("এই কথাটা আগে জানলে অনেক সময় বাঁচত", "অভিজ্ঞতা ও বিশ্লেষণ থেকে নেওয়া একটি গুরুত্বপূর্ণ শিক্ষা।"),
+    ]
+    hook, body = angles[index % len(angles)]
+    yt_cta = "Subscribe for more high-signal clips."
+    ig_cta = "Save this reel & share with someone who needs it."
+    tt_cta = "Follow for daily short breakdowns."
+    fb_cta = "কমেন্টে আপনার মতামত জানান ও শেয়ার করুন।"
+
     return PlatformPostsBundle(
         youtube_shorts=PlatformPostSpec(
-            title=f"{base_title} #shorts",
-            caption=f"{base_cap}\n\n{cta}",
-            hashtags=["#shorts", "#youtubeshorts", "#viralshorts", "#tips", "#growth"],
-            cta=cta,
+            title=f"{hook} ({start_s}s–{end_s}s) #shorts",
+            caption=f"{body}\n\n{yt_cta}",
+            hashtags=["#shorts", "#youtubeshorts", "#viralshorts", "#insights", "#learning"],
+            cta=yt_cta,
         ),
         instagram_reels=PlatformPostSpec(
-            title=base_title,
-            caption=f"{base_cap}\n\n{cta}",
-            hashtags=["#reels", "#reelsinstagram", "#viralreels", "#mindset", "#creators"],
-            cta=cta,
+            title=hook,
+            caption=f"{hook}\n\n{body}\n\n{ig_cta}",
+            hashtags=["#reels", "#reelsinstagram", "#viralreels", "#growthmindset", "#shorts"],
+            cta=ig_cta,
         ),
         tiktok=PlatformPostSpec(
-            title=base_title[:65],
-            caption=f"Wait for it — {base_cap} {cta}",
+            title=hook[:65],
+            caption=f"{hook} — {body} {tt_cta}",
             hashtags=["#tiktok", "#fyp", "#viral", "#learnontiktok", "#clips"],
-            cta=cta,
+            cta=tt_cta,
         ),
         facebook_reels=PlatformPostSpec(
-            title=base_title,
-            caption=f"দেখুন এই অংশটি — {base_cap}\n\n{cta}",
-            hashtags=["#facebookreels", "#reels", "#viral", "#bangladesh", "#content"],
-            cta=cta,
+            title=hook,
+            caption=f"{hook}\n\n{body}\n\n{fb_cta}",
+            hashtags=["#facebookreels", "#reels", "#viral", "#bangla", "#content"],
+            cta=fb_cta,
         ),
     )
 
@@ -373,9 +391,9 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
 
     fallback_items: List[GeneratedClipPlan] = []
     for i in range(safe_count):
-        bundle = build_fallback_bundle(i)
         start_s = min(max(0, total_duration - 45), max(0, i * step))
         end_s = min(total_duration, max(start_s + 30, start_s + 45))
+        bundle = build_fallback_bundle(i, start_s, end_s)
         fallback_items.append(
             GeneratedClipPlan(
                 start_sec=start_s,
@@ -390,7 +408,7 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
         )
 
     if not client:
-        print("[Gemini Warning] GEMINI_API_KEY missing; using fallback clip plans.")
+        print("[Gemini Warning] GEMINI_API_KEY missing; using varied fallback clip plans.")
         return fallback_items
 
     prompt = f"""
@@ -398,6 +416,7 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
     Analyze this long-form video URL: {url}
     Total duration is approximately {total_duration} seconds.
     Create {safe_count} distinct, high-retention vertical short clip plans (30 to 60 seconds each, within 0 to {total_duration} seconds).
+    Make EVERY clip have a distinct hook, topic angle, and wording—never repeat the same title or caption across clips.
 
     For each clip, tailor copy specifically to match the clip's topic AND each platform's style:
     - youtube_shorts: search/CTR-friendly title, clear description/caption, 5 tags including #shorts, and CTA.
@@ -407,21 +426,27 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
 
     Also populate top-level title, caption, hashtags, and lead_cta as a clean default summary.
     """
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=ClipBatchResponse,
-            ),
-        )
-        parsed = ClipBatchResponse.model_validate_json(response.text)
-        if parsed.items:
-            return parsed.items
-    except Exception as e:
-        print(f"[Gemini Error] {e} — falling back to default plan.")
 
+    models_to_try = ["gemini-3.8-flash", "gemini-2.5-flash"]
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ClipBatchResponse,
+                    ),
+                )
+                parsed = ClipBatchResponse.model_validate_json(response.text)
+                if parsed.items:
+                    return parsed.items
+            except Exception as e:
+                print(f"[Gemini Error model={model_name} attempt={attempt + 1}] {e}")
+                time.sleep(2 * (attempt + 1))
+
+    print("[Gemini Fallback] Using varied fallback plan after retries.")
     return fallback_items
 
 
