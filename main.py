@@ -44,6 +44,7 @@ app.add_middleware(
 app.mount("/media", StaticFiles(directory=str(MEDIA_DIR)), name="media")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
@@ -346,12 +347,40 @@ def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: s
 
 def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPostsBundle:
     angles = [
-        ("সবচেয়ে বড় ভুলটা কোথায় হয়?", "যে পয়েন্টটা ৯০% মানুষ মিস করেন, সেটা এখানে পরিষ্কার করা হয়েছে।"),
-        ("১ মিনিটে আসল সারমর্ম", "পুরো আলোচনা থেকে সবচেয়ে কার্যকরী অংশটি আলাদা করে তুলে ধরা হলো।"),
-        ("কীভাবে দ্রুত ফলাফল পাবেন?", "বাস্তবে প্রয়োগ করার মতো সরাসরি একটি ধাপ এখানে দেখানো হয়েছে।"),
-        ("এই কথাটা আগে জানলে অনেক সময় বাঁচত", "অভিজ্ঞতা ও বিশ্লেষণ থেকে নেওয়া একটি গুরুত্বপূর্ণ শিক্ষা।"),
+        (
+            "সবচেয়ে বড় ভুলটা কোথায় হয়?",
+            "যে পয়েন্টটা অধিকাংশ মানুষ মিস করেন, সেটা এখানে পরিষ্কার করা হয়েছে।",
+            ["#shorts", "#youtubeshorts", "#viralshorts", "#mistakes", "#tips"],
+            ["#reels", "#reelsinstagram", "#viralreels", "#growthmindset", "#tips"],
+            ["#tiktok", "#fyp", "#viral", "#learnontiktok", "#mistake"],
+            ["#facebookreels", "#reels", "#viral", "#bangla", "#tips"],
+        ),
+        (
+            "১ মিনিটে আসল সারমর্ম",
+            "পুরো আলোচনা থেকে সবচেয়ে কার্যকরী অংশটি আলাদা করে তুলে ধরা হলো।",
+            ["#shorts", "#youtubeshorts", "#summary", "#keytakeaway", "#insights"],
+            ["#reels", "#reelsinstagram", "#viralreels", "#summary", "#value"],
+            ["#tiktok", "#fyp", "#viral", "#storytime", "#clips"],
+            ["#facebookreels", "#reels", "#viral", "#bangladesh", "#insight"],
+        ),
+        (
+            "কীভাবে দ্রুত ফলাফল পাবেন?",
+            "বাস্তবে প্রয়োগ করার মতো সরাসরি একটি ধাপ এখানে দেখানো হয়েছে।",
+            ["#shorts", "#youtubeshorts", "#howto", "#productivity", "#growth"],
+            ["#reels", "#reelsinstagram", "#viralreels", "#productivity", "#creators"],
+            ["#tiktok", "#fyp", "#viral", "#howto", "#hacks"],
+            ["#facebookreels", "#reels", "#viral", "#bangla", "#howto"],
+        ),
+        (
+            "এই কথাটা আগে জানলে অনেক সময় বাঁচত",
+            "অভিজ্ঞতা ও বিশ্লেষণ থেকে নেওয়া একটি গুরুত্বপূর্ণ শিক্ষা।",
+            ["#shorts", "#youtubeshorts", "#lesson", "#mindset", "#viral"],
+            ["#reels", "#reelsinstagram", "#viralreels", "#mindset", "#reelsvideo"],
+            ["#tiktok", "#fyp", "#viral", "#wisdom", "#fypシ"],
+            ["#facebookreels", "#reels", "#viral", "#bangla", "#mindset"],
+        ),
     ]
-    hook, body = angles[index % len(angles)]
+    hook, body, yt_tags, ig_tags, tt_tags, fb_tags = angles[index % len(angles)]
     yt_cta = "Subscribe for more high-signal clips."
     ig_cta = "Save this reel & share with someone who needs it."
     tt_cta = "Follow for daily short breakdowns."
@@ -361,25 +390,25 @@ def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPosts
         youtube_shorts=PlatformPostSpec(
             title=f"{hook} ({start_s}s–{end_s}s) #shorts",
             caption=f"{body}\n\n{yt_cta}",
-            hashtags=["#shorts", "#youtubeshorts", "#viralshorts", "#insights", "#learning"],
+            hashtags=yt_tags,
             cta=yt_cta,
         ),
         instagram_reels=PlatformPostSpec(
             title=hook,
             caption=f"{hook}\n\n{body}\n\n{ig_cta}",
-            hashtags=["#reels", "#reelsinstagram", "#viralreels", "#growthmindset", "#shorts"],
+            hashtags=ig_tags,
             cta=ig_cta,
         ),
         tiktok=PlatformPostSpec(
             title=hook[:65],
             caption=f"{hook} — {body} {tt_cta}",
-            hashtags=["#tiktok", "#fyp", "#viral", "#learnontiktok", "#clips"],
+            hashtags=tt_tags,
             cta=tt_cta,
         ),
         facebook_reels=PlatformPostSpec(
             title=hook,
             caption=f"{hook}\n\n{body}\n\n{fb_cta}",
-            hashtags=["#facebookreels", "#reels", "#viral", "#bangla", "#content"],
+            hashtags=fb_tags,
             cta=fb_cta,
         ),
     )
@@ -427,9 +456,9 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
     Also populate top-level title, caption, hashtags, and lead_cta as a clean default summary.
     """
 
-    models_to_try = ["gemini-3.8-flash", "gemini-2.5-flash"]
+    models_to_try = [GEMINI_MODEL] if GEMINI_MODEL else ["gemini-3.8-flash"]
     for model_name in models_to_try:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -534,7 +563,7 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
 
         if source_mp4 is None:
             final_msg = (
-                f"{len(sorted_plans)}টি ক্লিপ প্ল্যান তৈরি হয়েছে, তবে YouTube থেকে ভিডিও ডাউনলোড করা যায়নি (লগ দেখুন)।"
+                f"{len(sorted_plans)}টি ক্লিপ প্ল্যান তৈরি হয়েছে, তবে YouTube সার্ভার ব্লকের কারণে ভিডিও ফাইল ডাউনলোড করা যায়নি।"
             )
         else:
             final_msg = f"সফলভাবে {rendered_count}টি 9:16 রিলস/শর্টস ও প্ল্যাটফর্ম কন্টেন্ট রেডি!"
