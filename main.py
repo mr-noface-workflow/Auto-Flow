@@ -1,9 +1,7 @@
 import os
 import json
-import time
 import uuid
-import base64
-import hashlib
+import math
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -17,22 +15,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from apscheduler.schedulers.background import BackgroundScheduler
-from google import genai
-from google.genai import types
+from PIL import Image, ImageDraw, ImageFont
 
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 MEDIA_DIR = BASE_DIR / "media"
-SOURCE_DIR = MEDIA_DIR / "sources"
+SCENES_DIR = MEDIA_DIR / "scenes"
 CLIPS_DIR = MEDIA_DIR / "clips"
-COOKIES_PATH = BASE_DIR / "cookies.txt"
 DB_PATH = BASE_DIR / "clipflow.db"
 
-SOURCE_DIR.mkdir(parents=True, exist_ok=True)
+SCENES_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Auto-Flow Personal AI Automation")
+app = FastAPI(title="Auto-Flow Animated Story Studio")
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,60 +40,12 @@ app.add_middleware(
 
 app.mount("/media", StaticFiles(directory=str(MEDIA_DIR)), name="media")
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://auto-flow-izpx.onrender.com").rstrip("/")
-YTDLP_COOKIES_B64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
-YTDLP_COOKIES_TXT = os.getenv("YTDLP_COOKIES_TXT", "").strip()
-
-
-def prepare_cookies_file():
-    if COOKIES_PATH.exists():
-        try:
-            COOKIES_PATH.unlink()
-        except Exception:
-            pass
-
-    raw_text = ""
-    if YTDLP_COOKIES_TXT:
-        raw_text = YTDLP_COOKIES_TXT
-    elif YTDLP_COOKIES_B64:
-        try:
-            raw_text = base64.b64decode(YTDLP_COOKIES_B64).decode("utf-8", errors="ignore")
-        except Exception as e:
-            print(f"[Cookies Decode Error] {e}")
-
-    # Netscape cookies file must have tab-separated lines with domain & path
-    valid_lines = []
-    for line in raw_text.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("# Netscape HTTP Cookie File") or s.startswith("# HTTP Cookie File"):
-            valid_lines.append("# Netscape HTTP Cookie File")
-            continue
-        if s.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 7:
-            valid_lines.append("\t".join(parts[:7]))
-
-    if len(valid_lines) >= 2:
-        COOKIES_PATH.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
-        print(f"[Cookies] Loaded {len(valid_lines) - 1} valid Netscape cookie entries.")
-    elif raw_text:
-        print("[Cookies Warning] Invalid Netscape format; skipping cookies.txt to avoid yt-dlp warnings.")
-
-
-prepare_cookies_file()
-
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 def get_db():
@@ -159,8 +107,8 @@ init_db()
 
 
 class VideoIngestRequest(BaseModel):
-    url: str
-    target_clips: int = 12
+    url: str  # এখানে এখন টপিক বা উপদেশমূলক কথাও আসবে
+    target_clips: int = 1
     interval_hours: int = 6
     platforms: List[str] = ["YouTube Shorts", "Instagram Reels", "TikTok", "Facebook Reels"]
 
@@ -179,19 +127,10 @@ class PlatformPostsBundle(BaseModel):
     facebook_reels: PlatformPostSpec
 
 
-class GeneratedClipPlan(BaseModel):
-    start_sec: int
-    end_sec: int
-    viral_score: int
-    title: str
-    caption: str
-    hashtags: List[str]
-    lead_cta: str
-    platform_posts: PlatformPostsBundle
-
-
-class ClipBatchResponse(BaseModel):
-    items: List[GeneratedClipPlan]
+class StoryScene(BaseModel):
+    narration: str
+    character_mood: str = "thoughtful"
+    duration_sec: int = 12
 
 
 class ClipOut(BaseModel):
@@ -265,318 +204,343 @@ def trigger_publish_webhook(clip_row: sqlite3.Row):
         print(f"[Publish Webhook Error] {e}")
 
 
-def download_source_video(url: str, job_id: str) -> Optional[Path]:
-    out_template = str(SOURCE_DIR / f"{job_id}.%(ext)s")
-    clients_to_try = [
-        "default",
-        "ios",
-        "android",
-        "tv_embedded,web",
-    ]
+def generate_story_scenes(prompt_text: str, total_target_sec: int = 75) -> List[StoryScene]:
+    clean_prompt = prompt_text.strip()
+    scene_count = 6
+    each_sec = max(10, min(15, total_target_sec // scene_count))
 
-    for client_arg in clients_to_try:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--force-ipv4",
-            "-f",
-            "bv*[height<=1080]+ba/b[height<=1080]/b",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            out_template,
-        ]
-        if client_arg != "default":
-            cmd.extend(["--extractor-args", f"youtube:player_client={client_arg}"])
-        if COOKIES_PATH.exists():
-            cmd.extend(["--cookies", str(COOKIES_PATH)])
-        cmd.append(url)
-
+    if GROQ_API_KEY:
         try:
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=240,
+            sys_msg = (
+                "You create short animated story scripts (about 70-90 seconds total across 6 scenes) "
+                "from a topic or moral/advice quote. Return JSON with key 'scenes', where each item has "
+                "'narration' (concise 1-2 sentences matching the user's language) and 'character_mood' "
+                "(e.g. curious, focused, surprised, wise, hopeful)."
             )
-            if res.returncode == 0:
-                expected = SOURCE_DIR / f"{job_id}.mp4"
-                if expected.exists():
-                    return expected
-                matches = list(SOURCE_DIR.glob(f"{job_id}.*"))
-                if matches:
-                    return matches[0]
-            else:
-                err_tail = (res.stderr or "")[-250:].strip()
-                print(f"[yt-dlp client={client_arg} failed] {err_tail}")
+            resp = httpx.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": GROQ_MODEL,
+                    "messages": [
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": f"Topic or advice: {clean_prompt}"},
+                    ],
+                    "temperature": 0.7,
+                    "response_format": {"type": "json_object"},
+                },
+                timeout=35,
+            )
+            resp.raise_for_status()
+            data = json.loads(resp.json()["choices"][0]["message"]["content"])
+            raw_scenes = data.get("scenes") or []
+            parsed = []
+            for s in raw_scenes[:8]:
+                nar = str(s.get("narration") or "").strip()
+                if nar:
+                    parsed.append(
+                        StoryScene(
+                            narration=nar,
+                            character_mood=str(s.get("character_mood") or "wise"),
+                            duration_sec=each_sec,
+                        )
+                    )
+            if len(parsed) >= 4:
+                return parsed
         except Exception as e:
-            print(f"[yt-dlp client={client_arg} exception] {e}")
+            print(f"[Groq Story Error] {e}")
 
-    return None
-
-
-def get_video_duration(source_mp4: Optional[Path]) -> int:
-    if not source_mp4 or not source_mp4.exists():
-        return 1800
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(source_mp4),
+    # ফ্রি অফলাইন/লোকাল গল্প জেনারেটর (কোনো API না থাকলেও কাজ করবে)
+    templates = [
+        ("curious", f"আজকের বিষয়: {clean_prompt} — চলুন এক ছোট গল্পে এর আসল অর্থ বুঝে নিই।"),
+        ("focused", "একদিন এক তরুণ নিজের লক্ষ্য নিয়ে খুব দ্বিধায় ছিল; সে মনে করত সবকিছু একসাথে ঠিক করতে হবে।"),
+        ("surprised", "হঠাৎ সে বুঝতে পারল, বড় পরিবর্তনের শুরু হয় ছোট একটি ধাপ ও ধৈর্য থেকে।"),
+        ("thoughtful", "যখন সে তাড়াহুড়ো না করে প্রতিদিন একটু একটু করে এগোতে শুরু করল, তখনই পথ পরিষ্কার হলো।"),
+        ("wise", f"মূল কথা হলো: {clean_prompt} — কথায় নয়, প্রতিদিনের অভ্যাসে এর প্রমাণ থাকে।"),
+        ("hopeful", "আপনিও আজই ছোট একটি পদক্ষেপ নিন—একটু একটু করেই বড় গল্প তৈরি হয়।"),
     ]
-    try:
-        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=30).decode().strip()
-        return max(60, int(float(out)))
-    except Exception:
-        return 1800
-
-
-def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: str) -> Optional[str]:
-    duration = max(15, min(90, end_sec - start_sec))
-    output_mp4 = CLIPS_DIR / f"{clip_id}.mp4"
-    vf_filter = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        str(max(0, start_sec)),
-        "-i",
-        str(source_mp4),
-        "-t",
-        str(duration),
-        "-vf",
-        vf_filter,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "25",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        str(output_mp4),
+    return [
+        StoryScene(narration=txt, character_mood=mood, duration_sec=each_sec)
+        for mood, txt in templates
     ]
+
+
+def load_font(size: int):
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> List[str]:
+    words = text.split()
+    if not words:
+        return [text]
+    lines = []
+    cur = words[0]
+    for w in words[1:]:
+        test = f"{cur} {w}"
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
+def render_cartoon_scene_image(
+    scene: StoryScene,
+    scene_idx: int,
+    total_scenes: int,
+    topic_label: str,
+    out_path: Path,
+):
+    w, h = 1080, 1920
+    palettes = [
+        ((15, 23, 42), (56, 189, 248), (30, 41, 59)),
+        ((24, 24, 27), (250, 204, 21), (39, 39, 42)),
+        ((20, 30, 27), (52, 211, 153), (26, 46, 39)),
+        ((30, 20, 42), (192, 132, 252), (46, 30, 62)),
+    ]
+    bg_col, accent_col, card_col = palettes[scene_idx % len(palettes)]
+
+    img = Image.new("RGB", (w, h), bg_col)
+    draw = ImageDraw.Draw(img)
+
+    # ডেকোরেটিভ কার্টুন ব্যাকগ্রাউন্ড সার্কেল ও গ্রিড অ্যাকসেন্ট
+    draw.ellipse((-180, -180, 520, 520), fill=card_col, outline=accent_col, width=4)
+    draw.ellipse((620, 1380, 1320, 2080), fill=card_col, outline=accent_col, width=4)
+
+    font_small = load_font(30)
+    font_title = load_font(42)
+    font_body = load_font(46)
+
+    # টপ ব্যাজ
+    draw.rounded_rectangle((70, 90, w - 70, 175), radius=28, fill=card_col, outline=accent_col, width=3)
+    draw.text(
+        (105, 114),
+        f"SCENE {scene_idx + 1}/{total_scenes}  •  {scene.character_mood.upper()}",
+        fill=accent_col,
+        font=font_small,
+    )
+
+    # সরল কার্টুন ক্যারেক্টার ইলাস্ট্রেশন (মাথা, চোখ, এক্সপ্রেশন, বডি)
+    cx, cy = w // 2, 660
+    # গ্লো রিং
+    draw.ellipse((cx - 210, cy - 210, cx + 210, cy + 210), outline=accent_col, width=5)
+    # বডি
+    draw.rounded_rectangle((cx - 150, cy + 120, cx + 150, cy + 360), radius=70, fill=card_col, outline=accent_col, width=5)
+    # মাথা
+    draw.ellipse((cx - 135, cy - 135, cx + 135, cy + 135), fill=(254, 215, 170), outline=(30, 41, 59), width=6)
+    # চুল/টুপি
+    draw.pieslice((cx - 140, cy - 150, cx + 140, cy + 20), start=180, end=360, fill=accent_col)
+    # চোখ
+    draw.ellipse((cx - 65, cy - 25, cx - 25, cy + 15), fill=(15, 23, 42))
+    draw.ellipse((cx + 25, cy - 25, cx + 65, cy + 15), fill=(15, 23, 42))
+    # মুখের অভিব্যক্তি
+    if scene.character_mood in ("hopeful", "wise"):
+        draw.arc((cx - 45, cy + 20, cx + 45, cy + 75), start=10, end=170, fill=(15, 23, 42), width=6)
+    elif scene.character_mood == "surprised":
+        draw.ellipse((cx - 22, cy + 32, cx + 22, cy + 76), outline=(15, 23, 42), width=5)
+    else:
+        draw.line((cx - 35, cy + 50, cx + 35, cy + 50), fill=(15, 23, 42), width=6)
+
+    # নিচের ডায়ালগ/গল্পের কার্ড
+    box_top = 1120
+    box_bottom = 1660
+    draw.rounded_rectangle((70, box_top, w - 70, box_bottom), radius=36, fill=card_col, outline=accent_col, width=4)
+
+    wrapped = wrap_lines(draw, scene.narration, font_body, w - 220)
+    y_cursor = box_top + 60
+    for line in wrapped[:6]:
+        draw.text((120, y_cursor), line, fill=(248, 250, 252), font=font_body)
+        y_cursor += 72
+
+    # টপিক ফুটার
+    topic_lines = wrap_lines(draw, f"Topic: {topic_label}", font_small, w - 160)
+    if topic_lines:
+        draw.text((90, 1720), topic_lines[0][:65], fill=(148, 163, 184), font=font_small)
+
+    img.save(out_path, "PNG")
+
+
+def build_animated_story_video(scenes: List[StoryScene], topic_label: str, clip_id: str) -> Optional[str]:
+    job_scene_dir = SCENES_DIR / clip_id
+    job_scene_dir.mkdir(parents=True, exist_ok=True)
+    seg_files: List[Path] = []
+
     try:
-        subprocess.run(
-            cmd,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=180,
+        total_s = len(scenes)
+        for idx, sc in enumerate(scenes):
+            img_path = job_scene_dir / f"scene_{idx}.png"
+            seg_path = job_scene_dir / f"seg_{idx}.mp4"
+            render_cartoon_scene_image(sc, idx, total_s, topic_label, img_path)
+
+            dur = max(6, min(20, sc.duration_sec))
+            # হালকা জুম-ইন অ্যানিমেশনসহ দৃশ্য তৈরি
+            zoom_expr = "min(zoom+0.0008,1.12)"
+            vf = (
+                f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={dur * 25}:s=1080x1920:fps=25,format=yuv420p"
+            )
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(img_path),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-t",
+                str(dur),
+                "-vf",
+                vf,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "26",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-shortest",
+                str(seg_path),
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            if seg_path.exists():
+                seg_files.append(seg_path)
+
+        if not seg_files:
+            return None
+
+        concat_list = job_scene_dir / "list.txt"
+        concat_list.write_text(
+            "\n".join([f"file '{p.resolve()}'" for p in seg_files]) + "\n",
+            encoding="utf-8",
         )
-        if output_mp4.exists():
+
+        final_mp4 = CLIPS_DIR / f"{clip_id}.mp4"
+        concat_cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "25",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(final_mp4),
+        ]
+        subprocess.run(concat_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        if final_mp4.exists() and final_mp4.stat().st_size > 5000:
             return f"/media/clips/{clip_id}.mp4"
     except Exception as e:
-        print(f"[FFmpeg Error] {e}")
+        print(f"[Animated Video Render Error] {e}")
+    finally:
+        for p in job_scene_dir.glob("*"):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        try:
+            job_scene_dir.rmdir()
+        except Exception:
+            pass
+
     return None
 
 
-def build_smart_local_bundle(url: str, index: int, start_s: int, end_s: int) -> PlatformPostsBundle:
-    url_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:6].upper()
-    angles = [
-        (
-            f"[{url_hash}] সবচেয়ে বড় ভুলটা কোথায় হয়?",
-            "যে পয়েন্টটা অধিকাংশ মানুষ মিস করেন, সেটা এখানে পরিষ্কার করা হয়েছে।",
-            ["#shorts", "#youtubeshorts", "#viralshorts", "#mistakes", "#tips"],
-            ["#reels", "#reelsinstagram", "#viralreels", "#growthmindset", "#tips"],
-            ["#tiktok", "#fyp", "#viral", "#learnontiktok", "#mistake"],
-            ["#facebookreels", "#reels", "#viral", "#bangla", "#tips"],
-        ),
-        (
-            f"[{url_hash}] ১ মিনিটে আসল সারমর্ম",
-            "পুরো আলোচনা থেকে সবচেয়ে কার্যকরী অংশটি আলাদা করে তুলে ধরা হলো।",
-            ["#shorts", "#youtubeshorts", "#summary", "#keytakeaway", "#insights"],
-            ["#reels", "#reelsinstagram", "#viralreels", "#summary", "#value"],
-            ["#tiktok", "#fyp", "#viral", "#storytime", "#clips"],
-            ["#facebookreels", "#reels", "#viral", "#bangladesh", "#insight"],
-        ),
-        (
-            f"[{url_hash}] কীভাবে দ্রুত ফলাফল পাবেন?",
-            "বাস্তবে প্রয়োগ করার মতো সরাসরি একটি ধাপ এখানে দেখানো হয়েছে।",
-            ["#shorts", "#youtubeshorts", "#howto", "#productivity", "#growth"],
-            ["#reels", "#reelsinstagram", "#viralreels", "#productivity", "#creators"],
-            ["#tiktok", "#fyp", "#viral", "#howto", "#hacks"],
-            ["#facebookreels", "#reels", "#viral", "#bangla", "#howto"],
-        ),
-        (
-            f"[{url_hash}] এই কথাটা আগে জানলে সময় বাঁচত",
-            "অভিজ্ঞতা ও বিশ্লেষণ থেকে নেওয়া একটি গুরুত্বপূর্ণ শিক্ষা।",
-            ["#shorts", "#youtubeshorts", "#lesson", "#mindset", "#viral"],
-            ["#reels", "#reelsinstagram", "#viralreels", "#mindset", "#reelsvideo"],
-            ["#tiktok", "#fyp", "#viral", "#wisdom", "#fypシ"],
-            ["#facebookreels", "#reels", "#viral", "#bangla", "#mindset"],
-        ),
-    ]
-    hook, body, yt_tags, ig_tags, tt_tags, fb_tags = angles[index % len(angles)]
-    yt_cta = "Subscribe for more high-signal clips."
-    ig_cta = "Save this reel & share with someone who needs it."
-    tt_cta = "Follow for daily short breakdowns."
-    fb_cta = "কমেন্টে আপনার মতামত জানান ও শেয়ার করুন।"
+def build_platform_bundle(topic_text: str, scenes: List[StoryScene], index: int) -> PlatformPostsBundle:
+    short_topic = topic_text.strip()[:70]
+    first_line = scenes[0].narration if scenes else short_topic
+    moral_line = scenes[-2].narration if len(scenes) >= 2 else short_topic
+    cta_default = "এই বার্তাটি কেমন লাগল কমেন্টে জানান এবং প্রয়োজনীয় মানুষের সাথে শেয়ার করুন।"
 
     return PlatformPostsBundle(
         youtube_shorts=PlatformPostSpec(
-            title=f"{hook} ({start_s}s–{end_s}s) #shorts",
-            caption=f"{body}\n\n{yt_cta}",
-            hashtags=yt_tags,
-            cta=yt_cta,
+            title=f"{short_topic} | Animated Story #{index + 1} #shorts",
+            caption=f"{first_line}\n\n{moral_line}\n\n{cta_default}",
+            hashtags=["#shorts", "#animation", "#story", "#motivation", "#bangla"],
+            cta=cta_default,
         ),
         instagram_reels=PlatformPostSpec(
-            title=hook,
-            caption=f"{hook}\n\n{body}\n\n{ig_cta}",
-            hashtags=ig_tags,
-            cta=ig_cta,
+            title=short_topic,
+            caption=f"✨ {short_topic}\n\n{moral_line}\n\n{cta_default}",
+            hashtags=["#reels", "#animatedstory", "#reelsinstagram", "#mindset", "#storytime"],
+            cta=cta_default,
         ),
         tiktok=PlatformPostSpec(
-            title=hook[:65],
-            caption=f"{hook} — {body} {tt_cta}",
-            hashtags=tt_tags,
-            cta=tt_cta,
+            title=short_topic[:65],
+            caption=f"{short_topic} — {moral_line} {cta_default}",
+            hashtags=["#tiktok", "#fyp", "#animation", "#storytime", "#viral"],
+            cta=cta_default,
         ),
         facebook_reels=PlatformPostSpec(
-            title=hook,
-            caption=f"{hook}\n\n{body}\n\n{fb_cta}",
-            hashtags=fb_tags,
-            cta=fb_cta,
+            title=short_topic,
+            caption=f"🎬 {short_topic}\n\n{moral_line}\n\n{cta_default}",
+            hashtags=["#facebookreels", "#reels", "#story", "#bangladesh", "#motivation"],
+            cta=cta_default,
         ),
     )
 
 
-def plan_clips_with_groq(url: str, count: int, total_duration: int) -> Optional[List[GeneratedClipPlan]]:
-    if not GROQ_API_KEY:
-        return None
-    prompt = f"""
-    Return ONLY valid JSON with key "items" containing {count} clip objects for video {url} (duration {total_duration}s).
-    Each object must have: start_sec (int), end_sec (int), viral_score (int), title (str), caption (str),
-    hashtags (list of 5 strings), lead_cta (str), and platform_posts with keys youtube_shorts, instagram_reels,
-    tiktok, facebook_reels—each having title, caption, hashtags (list of 5 strings), cta.
-    Make each clip unique.
-    """
-    try:
-        resp = httpx.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": GROQ_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.7,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=45,
-        )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        parsed = ClipBatchResponse.model_validate_json(content)
-        if parsed.items:
-            return parsed.items
-    except Exception as e:
-        print(f"[Groq Fallback Error] {e}")
-    return None
-
-
-def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[GeneratedClipPlan]:
-    safe_count = max(1, min(25, count))
-    step = max(30, (max(90, total_duration) - 60) // safe_count)
-
-    fallback_items: List[GeneratedClipPlan] = []
-    for i in range(safe_count):
-        start_s = min(max(0, total_duration - 45), max(0, i * step))
-        end_s = min(total_duration, max(start_s + 30, start_s + 45))
-        bundle = build_smart_local_bundle(url, i, start_s, end_s)
-        fallback_items.append(
-            GeneratedClipPlan(
-                start_sec=start_s,
-                end_sec=end_s,
-                viral_score=max(70, 96 - i),
-                title=bundle.youtube_shorts.title,
-                caption=bundle.instagram_reels.caption,
-                hashtags=bundle.instagram_reels.hashtags,
-                lead_cta=bundle.instagram_reels.cta,
-                platform_posts=bundle,
-            )
-        )
-
-    if client and GEMINI_MODEL:
-        prompt = f"""
-        Analyze this video URL: {url} (approx {total_duration} seconds).
-        Create {safe_count} distinct vertical short clip plans (30-60s each) with tailored copy for
-        youtube_shorts, instagram_reels, tiktok, and facebook_reels.
-        """
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=ClipBatchResponse,
-                    ),
-                )
-                parsed = ClipBatchResponse.model_validate_json(response.text)
-                if parsed.items:
-                    return parsed.items
-            except Exception as e:
-                print(f"[Gemini Retry {attempt + 1}] {e}")
-                time.sleep(1.5)
-
-    groq_items = plan_clips_with_groq(url, safe_count, total_duration)
-    if groq_items:
-        return groq_items
-
-    return fallback_items
-
-
-def process_video_pipeline(job_id: str, req: VideoIngestRequest):
+def process_story_pipeline(job_id: str, req: VideoIngestRequest):
     conn = get_db()
     try:
+        prompt_text = req.url.strip()
         conn.execute(
             "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
-            ("processing", "ভিডিও ডাউনলোড হচ্ছে...", job_id),
+            ("processing", "টপিক/উপদেশ থেকে অ্যানিমেটেড গল্পের দৃশ্য তৈরি হচ্ছে...", job_id),
         )
         conn.commit()
 
-        source_mp4 = download_source_video(req.url, job_id)
-        total_duration = get_video_duration(source_mp4)
+        scenes = generate_story_scenes(prompt_text, total_target_sec=75)
+        total_dur = sum(max(6, min(20, s.duration_sec)) for s in scenes)
 
-        conn.execute(
-            "UPDATE jobs SET message = ? WHERE id = ?",
-            ("প্ল্যাটফর্ম অনুযায়ী টাইটেল, ক্যাপশন, হ্যাসট্যাগ ও CTA তৈরি হচ্ছে...", job_id),
-        )
-        conn.commit()
+        clip_count = max(1, min(3, req.target_clips if req.target_clips <= 3 else 1))
+        base_time = datetime.now(timezone.utc) + timedelta(minutes=10)
+        created_count = 0
 
-        plans = plan_clips_with_ai(req.url, req.target_clips, total_duration)
-        sorted_plans = sorted(plans, key=lambda x: x.viral_score, reverse=True)
-
-        base_time = datetime.now(timezone.utc) + timedelta(minutes=15)
-        rendered_count = 0
-
-        for idx, plan in enumerate(sorted_plans):
+        for idx in range(clip_count):
             clip_id = str(uuid.uuid4())[:8]
             conn.execute(
                 "UPDATE jobs SET message = ? WHERE id = ?",
-                (f"রিলস কাটিং ও 9:16 রেন্ডারিং ({idx + 1}/{len(sorted_plans)})...", job_id),
+                (f"কার্টুন/অ্যানিমেশন দৃশ্য ও 9:16 ভিডিও রেন্ডার হচ্ছে ({idx + 1}/{clip_count})...", job_id),
             )
             conn.commit()
 
-            start_s = max(0, min(plan.start_sec, max(0, total_duration - 20)))
-            end_s = max(start_s + 20, min(plan.end_sec, total_duration))
+            video_rel_path = build_animated_story_video(scenes, prompt_text, clip_id)
+            if video_rel_path:
+                created_count += 1
 
-            video_rel_path = None
-            if source_mp4 and source_mp4.exists():
-                video_rel_path = cut_vertical_clip(source_mp4, start_s, end_s, clip_id)
-                if video_rel_path:
-                    rendered_count += 1
-
+            bundle = build_platform_bundle(prompt_text, scenes, idx)
             scheduled_at = (base_time + timedelta(hours=idx * max(1, req.interval_hours))).isoformat()
 
             conn.execute(
@@ -590,15 +554,15 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
                 (
                     clip_id,
                     job_id,
-                    req.url,
-                    start_s,
-                    end_s,
-                    plan.viral_score,
-                    plan.title,
-                    plan.caption,
-                    json.dumps(plan.hashtags),
-                    plan.lead_cta,
-                    plan.platform_posts.model_dump_json(),
+                    prompt_text,
+                    0,
+                    total_dur,
+                    max(75, 95 - idx),
+                    bundle.youtube_shorts.title,
+                    bundle.instagram_reels.caption,
+                    json.dumps(bundle.instagram_reels.hashtags),
+                    bundle.instagram_reels.cta,
+                    bundle.model_dump_json(),
                     json.dumps(req.platforms),
                     scheduled_at,
                     video_rel_path,
@@ -608,30 +572,17 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
             )
             conn.commit()
 
-        if source_mp4 and source_mp4.exists():
-            try:
-                source_mp4.unlink()
-            except Exception:
-                pass
-
         conn.execute(
             "INSERT OR REPLACE INTO system_meta (key, value) VALUES ('empty_alert_sent', '0')"
         )
-
-        if source_mp4 is None:
-            final_msg = (
-                f"{len(sorted_plans)}টি ক্লিপ ও ক্যাপশন রেডি (YouTube সার্ভার থেকে ভিডিও নামেনি—সরাসরি MP4/অন্য লিংক দিয়ে ভিডিও কাটিং টেস্ট করতে পারেন)।"
-            )
-        else:
-            final_msg = f"সফলভাবে {rendered_count}টি 9:16 রিলস/শর্টস ও প্ল্যাটফর্ম কন্টেন্ট রেডি!"
-
+        msg = f"সফলভাবে {created_count}টি অ্যানিমেটেড গল্পের ভিডিও তৈরি হয়েছে! প্লেয়ারে চালিয়ে দেখুন।"
         conn.execute(
             "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
-            ("completed", final_msg, job_id),
+            ("completed", msg, job_id),
         )
         conn.commit()
     except Exception as e:
-        print(f"[Pipeline Error] {e}")
+        print(f"[Story Pipeline Error] {e}")
         conn.execute(
             "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
             ("failed", f"ত্রুটি: {str(e)}", job_id),
@@ -666,7 +617,7 @@ def scheduled_publisher_tick():
             ).fetchone()
             if not meta or meta["value"] != "1":
                 send_telegram_alert(
-                    "🔔 Auto-Flow Alert: সব রিলস/শর্টস পোস্ট শেষ! নতুন ভিডিও বা পডকাস্টের লিংক পেস্ট করুন।"
+                    "🔔 Auto-Flow Alert: সব অ্যানিমেটেড ভিডিও পোস্ট শেষ! নতুন টপিক বা উপদেশ লিখুন।"
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO system_meta (key, value) VALUES ('empty_alert_sent', '1')"
@@ -683,7 +634,7 @@ scheduler.start()
 
 @app.get("/")
 def root():
-    return {"service": "Auto-Flow Backend", "status": "ok"}
+    return {"service": "Auto-Flow Animated Studio", "status": "ok"}
 
 
 @app.get("/health")
@@ -741,7 +692,7 @@ def get_state():
         needs_alert = (len(clips_out) == 0 or scheduled_count == 0) and not is_processing
 
         alert_msg = (
-            "সব শর্টস/রিলস শেষ হয়ে গেছে! নতুন ট্রেন্ডিং ইউটিউব ভিডিও বা পডকাস্টের লিংক পেস্ট করুন।"
+            "সব ভিডিও শেষ হয়ে গেছে! নতুন কোনো টপিক বা উপদেশমূলক কথা লিখে Run Auto চাপুন।"
             if needs_alert
             else None
         )
@@ -759,7 +710,7 @@ def get_state():
 @app.post("/api/ingest")
 def ingest_video(req: VideoIngestRequest, background_tasks: BackgroundTasks):
     if not req.url.strip():
-        raise HTTPException(status_code=400, detail="একটি বৈধ YouTube বা পডকাস্ট লিংক দিন।")
+        raise HTTPException(status_code=400, detail="একটি টপিক বা উপদেশমূলক কথা লিখুন।")
 
     job_id = str(uuid.uuid4())[:8]
     conn = get_db()
@@ -770,7 +721,7 @@ def ingest_video(req: VideoIngestRequest, background_tasks: BackgroundTasks):
                 job_id,
                 req.url.strip(),
                 "queued",
-                "কিউতে যুক্ত হয়েছে, প্রসেসিং শুরু হচ্ছে...",
+                "কিউতে যুক্ত হয়েছে, অ্যানিমেশন গল্প তৈরি শুরু হচ্ছে...",
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
@@ -778,7 +729,7 @@ def ingest_video(req: VideoIngestRequest, background_tasks: BackgroundTasks):
     finally:
         conn.close()
 
-    background_tasks.add_task(process_video_pipeline, job_id, req)
+    background_tasks.add_task(process_story_pipeline, job_id, req)
     return {"job_id": job_id, "status": "queued"}
 
 
