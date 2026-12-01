@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 import base64
+import hashlib
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -45,6 +46,9 @@ app.mount("/media", StaticFiles(directory=str(MEDIA_DIR)), name="media")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
@@ -52,16 +56,46 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://auto-flow-izpx.onrender.
 YTDLP_COOKIES_B64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
 YTDLP_COOKIES_TXT = os.getenv("YTDLP_COOKIES_TXT", "").strip()
 
-if YTDLP_COOKIES_TXT:
-    try:
-        COOKIES_PATH.write_text(YTDLP_COOKIES_TXT, encoding="utf-8")
-    except Exception as e:
-        print(f"[Cookies TXT Error] {e}")
-elif YTDLP_COOKIES_B64:
-    try:
-        COOKIES_PATH.write_bytes(base64.b64decode(YTDLP_COOKIES_B64))
-    except Exception as e:
-        print(f"[Cookies Decode Error] {e}")
+
+def prepare_cookies_file():
+    if COOKIES_PATH.exists():
+        try:
+            COOKIES_PATH.unlink()
+        except Exception:
+            pass
+
+    raw_text = ""
+    if YTDLP_COOKIES_TXT:
+        raw_text = YTDLP_COOKIES_TXT
+    elif YTDLP_COOKIES_B64:
+        try:
+            raw_text = base64.b64decode(YTDLP_COOKIES_B64).decode("utf-8", errors="ignore")
+        except Exception as e:
+            print(f"[Cookies Decode Error] {e}")
+
+    # Netscape cookies file must have tab-separated lines with domain & path
+    valid_lines = []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("# Netscape HTTP Cookie File") or s.startswith("# HTTP Cookie File"):
+            valid_lines.append("# Netscape HTTP Cookie File")
+            continue
+        if s.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            valid_lines.append("\t".join(parts[:7]))
+
+    if len(valid_lines) >= 2:
+        COOKIES_PATH.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
+        print(f"[Cookies] Loaded {len(valid_lines) - 1} valid Netscape cookie entries.")
+    elif raw_text:
+        print("[Cookies Warning] Invalid Netscape format; skipping cookies.txt to avoid yt-dlp warnings.")
+
+
+prepare_cookies_file()
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -275,7 +309,7 @@ def download_source_video(url: str, job_id: str) -> Optional[Path]:
                 if matches:
                     return matches[0]
             else:
-                err_tail = (res.stderr or "")[-350:].strip()
+                err_tail = (res.stderr or "")[-250:].strip()
                 print(f"[yt-dlp client={client_arg} failed] {err_tail}")
         except Exception as e:
             print(f"[yt-dlp client={client_arg} exception] {e}")
@@ -345,10 +379,11 @@ def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: s
     return None
 
 
-def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPostsBundle:
+def build_smart_local_bundle(url: str, index: int, start_s: int, end_s: int) -> PlatformPostsBundle:
+    url_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:6].upper()
     angles = [
         (
-            "সবচেয়ে বড় ভুলটা কোথায় হয়?",
+            f"[{url_hash}] সবচেয়ে বড় ভুলটা কোথায় হয়?",
             "যে পয়েন্টটা অধিকাংশ মানুষ মিস করেন, সেটা এখানে পরিষ্কার করা হয়েছে।",
             ["#shorts", "#youtubeshorts", "#viralshorts", "#mistakes", "#tips"],
             ["#reels", "#reelsinstagram", "#viralreels", "#growthmindset", "#tips"],
@@ -356,7 +391,7 @@ def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPosts
             ["#facebookreels", "#reels", "#viral", "#bangla", "#tips"],
         ),
         (
-            "১ মিনিটে আসল সারমর্ম",
+            f"[{url_hash}] ১ মিনিটে আসল সারমর্ম",
             "পুরো আলোচনা থেকে সবচেয়ে কার্যকরী অংশটি আলাদা করে তুলে ধরা হলো।",
             ["#shorts", "#youtubeshorts", "#summary", "#keytakeaway", "#insights"],
             ["#reels", "#reelsinstagram", "#viralreels", "#summary", "#value"],
@@ -364,7 +399,7 @@ def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPosts
             ["#facebookreels", "#reels", "#viral", "#bangladesh", "#insight"],
         ),
         (
-            "কীভাবে দ্রুত ফলাফল পাবেন?",
+            f"[{url_hash}] কীভাবে দ্রুত ফলাফল পাবেন?",
             "বাস্তবে প্রয়োগ করার মতো সরাসরি একটি ধাপ এখানে দেখানো হয়েছে।",
             ["#shorts", "#youtubeshorts", "#howto", "#productivity", "#growth"],
             ["#reels", "#reelsinstagram", "#viralreels", "#productivity", "#creators"],
@@ -372,7 +407,7 @@ def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPosts
             ["#facebookreels", "#reels", "#viral", "#bangla", "#howto"],
         ),
         (
-            "এই কথাটা আগে জানলে অনেক সময় বাঁচত",
+            f"[{url_hash}] এই কথাটা আগে জানলে সময় বাঁচত",
             "অভিজ্ঞতা ও বিশ্লেষণ থেকে নেওয়া একটি গুরুত্বপূর্ণ শিক্ষা।",
             ["#shorts", "#youtubeshorts", "#lesson", "#mindset", "#viral"],
             ["#reels", "#reelsinstagram", "#viralreels", "#mindset", "#reelsvideo"],
@@ -414,6 +449,41 @@ def build_fallback_bundle(index: int, start_s: int, end_s: int) -> PlatformPosts
     )
 
 
+def plan_clips_with_groq(url: str, count: int, total_duration: int) -> Optional[List[GeneratedClipPlan]]:
+    if not GROQ_API_KEY:
+        return None
+    prompt = f"""
+    Return ONLY valid JSON with key "items" containing {count} clip objects for video {url} (duration {total_duration}s).
+    Each object must have: start_sec (int), end_sec (int), viral_score (int), title (str), caption (str),
+    hashtags (list of 5 strings), lead_cta (str), and platform_posts with keys youtube_shorts, instagram_reels,
+    tiktok, facebook_reels—each having title, caption, hashtags (list of 5 strings), cta.
+    Make each clip unique.
+    """
+    try:
+        resp = httpx.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": GROQ_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.7,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=45,
+        )
+        resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"]["content"]
+        parsed = ClipBatchResponse.model_validate_json(content)
+        if parsed.items:
+            return parsed.items
+    except Exception as e:
+        print(f"[Groq Fallback Error] {e}")
+    return None
+
+
 def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[GeneratedClipPlan]:
     safe_count = max(1, min(25, count))
     step = max(30, (max(90, total_duration) - 60) // safe_count)
@@ -422,7 +492,7 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
     for i in range(safe_count):
         start_s = min(max(0, total_duration - 45), max(0, i * step))
         end_s = min(total_duration, max(start_s + 30, start_s + 45))
-        bundle = build_fallback_bundle(i, start_s, end_s)
+        bundle = build_smart_local_bundle(url, i, start_s, end_s)
         fallback_items.append(
             GeneratedClipPlan(
                 start_sec=start_s,
@@ -436,32 +506,16 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
             )
         )
 
-    if not client:
-        print("[Gemini Warning] GEMINI_API_KEY missing; using varied fallback clip plans.")
-        return fallback_items
-
-    prompt = f"""
-    You are an expert short-form content strategist & multi-platform social media publisher.
-    Analyze this long-form video URL: {url}
-    Total duration is approximately {total_duration} seconds.
-    Create {safe_count} distinct, high-retention vertical short clip plans (30 to 60 seconds each, within 0 to {total_duration} seconds).
-    Make EVERY clip have a distinct hook, topic angle, and wording—never repeat the same title or caption across clips.
-
-    For each clip, tailor copy specifically to match the clip's topic AND each platform's style:
-    - youtube_shorts: search/CTR-friendly title, clear description/caption, 5 tags including #shorts, and CTA.
-    - instagram_reels: punchy hook caption, value/story, 5 niche hashtags, and CTA.
-    - tiktok: fast hook caption, concise wording, 5 trend/discovery hashtags, and CTA.
-    - facebook_reels: conversational/relatable caption, 5 hashtags, and comment/link CTA.
-
-    Also populate top-level title, caption, hashtags, and lead_cta as a clean default summary.
-    """
-
-    models_to_try = [GEMINI_MODEL] if GEMINI_MODEL else ["gemini-3.8-flash"]
-    for model_name in models_to_try:
-        for attempt in range(3):
+    if client and GEMINI_MODEL:
+        prompt = f"""
+        Analyze this video URL: {url} (approx {total_duration} seconds).
+        Create {safe_count} distinct vertical short clip plans (30-60s each) with tailored copy for
+        youtube_shorts, instagram_reels, tiktok, and facebook_reels.
+        """
+        for attempt in range(2):
             try:
                 response = client.models.generate_content(
-                    model=model_name,
+                    model=GEMINI_MODEL,
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
@@ -472,10 +526,13 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
                 if parsed.items:
                     return parsed.items
             except Exception as e:
-                print(f"[Gemini Error model={model_name} attempt={attempt + 1}] {e}")
-                time.sleep(2 * (attempt + 1))
+                print(f"[Gemini Retry {attempt + 1}] {e}")
+                time.sleep(1.5)
 
-    print("[Gemini Fallback] Using varied fallback plan after retries.")
+    groq_items = plan_clips_with_groq(url, safe_count, total_duration)
+    if groq_items:
+        return groq_items
+
     return fallback_items
 
 
@@ -563,7 +620,7 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
 
         if source_mp4 is None:
             final_msg = (
-                f"{len(sorted_plans)}টি ক্লিপ প্ল্যান তৈরি হয়েছে, তবে YouTube সার্ভার ব্লকের কারণে ভিডিও ফাইল ডাউনলোড করা যায়নি।"
+                f"{len(sorted_plans)}টি ক্লিপ ও ক্যাপশন রেডি (YouTube সার্ভার থেকে ভিডিও নামেনি—সরাসরি MP4/অন্য লিংক দিয়ে ভিডিও কাটিং টেস্ট করতে পারেন)।"
             )
         else:
             final_msg = f"সফলভাবে {rendered_count}টি 9:16 রিলস/শর্টস ও প্ল্যাটফর্ম কন্টেন্ট রেডি!"
