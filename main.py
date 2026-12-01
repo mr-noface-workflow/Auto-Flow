@@ -1,6 +1,7 @@
 import os
 import json
 import uuid
+import base64
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -23,6 +24,7 @@ BASE_DIR = Path(__file__).resolve().parent
 MEDIA_DIR = BASE_DIR / "media"
 SOURCE_DIR = MEDIA_DIR / "sources"
 CLIPS_DIR = MEDIA_DIR / "clips"
+COOKIES_PATH = BASE_DIR / "cookies.txt"
 DB_PATH = BASE_DIR / "clipflow.db"
 
 SOURCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -45,6 +47,13 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PUBLISH_WEBHOOK_URL = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://auto-flow-izpx.onrender.com").rstrip("/")
+YTDLP_COOKIES_B64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+
+if YTDLP_COOKIES_B64:
+    try:
+        COOKIES_PATH.write_bytes(base64.b64decode(YTDLP_COOKIES_B64))
+    except Exception as e:
+        print(f"[Cookies Decode Error] {e}")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -216,26 +225,43 @@ def trigger_publish_webhook(clip_row: sqlite3.Row):
 
 def download_source_video(url: str, job_id: str) -> Optional[Path]:
     out_template = str(SOURCE_DIR / f"{job_id}.%(ext)s")
-    cmd = [
+    base_cmd = [
         "yt-dlp",
         "--no-playlist",
+        "--no-warnings",
+        "--extractor-args",
+        "youtube:player_client=android,web",
         "-f",
-        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "bv*[height<=1080]+ba/b[height<=1080]/b",
         "--merge-output-format",
         "mp4",
         "-o",
         out_template,
-        url,
     ]
+    if COOKIES_PATH.exists():
+        base_cmd.extend(["--cookies", str(COOKIES_PATH)])
+    base_cmd.append(url)
+
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        res = subprocess.run(
+            base_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=240,
+        )
+        if res.returncode != 0:
+            err_tail = (res.stderr or "")[-600:].strip()
+            print(f"[yt-dlp Failed] exit={res.returncode} detail={err_tail}")
+            return None
+
         expected = SOURCE_DIR / f"{job_id}.mp4"
         if expected.exists():
             return expected
         matches = list(SOURCE_DIR.glob(f"{job_id}.*"))
         return matches[0] if matches else None
     except Exception as e:
-        print(f"[yt-dlp Error] {e}")
+        print(f"[yt-dlp Exception] {e}")
         return None
 
 
@@ -253,7 +279,7 @@ def get_video_duration(source_mp4: Optional[Path]) -> int:
         str(source_mp4),
     ]
     try:
-        out = subprocess.check_output(cmd).decode().strip()
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=30).decode().strip()
         return max(60, int(float(out)))
     except Exception:
         return 1800
@@ -277,9 +303,9 @@ def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: s
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "ultrafast",
         "-crf",
-        "23",
+        "25",
         "-c:a",
         "aac",
         "-b:a",
@@ -287,7 +313,13 @@ def cut_vertical_clip(source_mp4: Path, start_sec: int, end_sec: int, clip_id: s
         str(output_mp4),
     ]
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=180,
+        )
         if output_mp4.exists():
             return f"/media/clips/{clip_id}.mp4"
     except Exception as e:
@@ -329,24 +361,29 @@ def build_fallback_bundle(index: int) -> PlatformPostsBundle:
 
 def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[GeneratedClipPlan]:
     safe_count = max(1, min(25, count))
-    if not client:
-        step = max(30, (total_duration - 60) // safe_count)
-        items = []
-        for i in range(safe_count):
-            bundle = build_fallback_bundle(i)
-            items.append(
-                GeneratedClipPlan(
-                    start_sec=min(total_duration - 45, max(0, i * step)),
-                    end_sec=min(total_duration, max(45, i * step + 45)),
-                    viral_score=max(70, 96 - i),
-                    title=bundle.youtube_shorts.title,
-                    caption=bundle.instagram_reels.caption,
-                    hashtags=bundle.instagram_reels.hashtags,
-                    lead_cta=bundle.instagram_reels.cta,
-                    platform_posts=bundle,
-                )
+    step = max(30, (max(90, total_duration) - 60) // safe_count)
+
+    fallback_items: List[GeneratedClipPlan] = []
+    for i in range(safe_count):
+        bundle = build_fallback_bundle(i)
+        start_s = min(max(0, total_duration - 45), max(0, i * step))
+        end_s = min(total_duration, max(start_s + 30, start_s + 45))
+        fallback_items.append(
+            GeneratedClipPlan(
+                start_sec=start_s,
+                end_sec=end_s,
+                viral_score=max(70, 96 - i),
+                title=bundle.youtube_shorts.title,
+                caption=bundle.instagram_reels.caption,
+                hashtags=bundle.instagram_reels.hashtags,
+                lead_cta=bundle.instagram_reels.cta,
+                platform_posts=bundle,
             )
-        return items
+        )
+
+    if not client:
+        print("[Gemini Warning] GEMINI_API_KEY missing; using fallback clip plans.")
+        return fallback_items
 
     prompt = f"""
     You are an expert short-form content strategist & multi-platform social media publisher.
@@ -362,15 +399,22 @@ def plan_clips_with_ai(url: str, count: int, total_duration: int) -> List[Genera
 
     Also populate top-level title, caption, hashtags, and lead_cta as a clean default summary.
     """
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ClipBatchResponse,
-        ),
-    )
-    return ClipBatchResponse.model_validate_json(response.text).items
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ClipBatchResponse,
+            ),
+        )
+        parsed = ClipBatchResponse.model_validate_json(response.text)
+        if parsed.items:
+            return parsed.items
+    except Exception as e:
+        print(f"[Gemini Error] {e} — falling back to default plan.")
+
+    return fallback_items
 
 
 def process_video_pipeline(job_id: str, req: VideoIngestRequest):
@@ -395,6 +439,7 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
         sorted_plans = sorted(plans, key=lambda x: x.viral_score, reverse=True)
 
         base_time = datetime.now(timezone.utc) + timedelta(minutes=15)
+        rendered_count = 0
 
         for idx, plan in enumerate(sorted_plans):
             clip_id = str(uuid.uuid4())[:8]
@@ -408,8 +453,10 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
             end_s = max(start_s + 20, min(plan.end_sec, total_duration))
 
             video_rel_path = None
-            if source_mp4:
+            if source_mp4 and source_mp4.exists():
                 video_rel_path = cut_vertical_clip(source_mp4, start_s, end_s, clip_id)
+                if video_rel_path:
+                    rendered_count += 1
 
             scheduled_at = (base_time + timedelta(hours=idx * max(1, req.interval_hours))).isoformat()
 
@@ -451,12 +498,21 @@ def process_video_pipeline(job_id: str, req: VideoIngestRequest):
         conn.execute(
             "INSERT OR REPLACE INTO system_meta (key, value) VALUES ('empty_alert_sent', '0')"
         )
+
+        if source_mp4 is None:
+            final_msg = (
+                f"{len(sorted_plans)}টি ক্লিপ প্ল্যান তৈরি হয়েছে, তবে YouTube থেকে ভিডিও ডাউনলোড করা যায়নি (লগ দেখুন)।"
+            )
+        else:
+            final_msg = f"সফলভাবে {rendered_count}টি 9:16 রিলস/শর্টস ও প্ল্যাটফর্ম কন্টেন্ট রেডি!"
+
         conn.execute(
             "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
-            ("completed", f"সফলভাবে {len(sorted_plans)}টি রিলস/শর্টস ও প্ল্যাটফর্ম কন্টেন্ট রেডি!", job_id),
+            ("completed", final_msg, job_id),
         )
         conn.commit()
     except Exception as e:
+        print(f"[Pipeline Error] {e}")
         conn.execute(
             "UPDATE jobs SET status = ?, message = ? WHERE id = ?",
             ("failed", f"ত্রুটি: {str(e)}", job_id),
